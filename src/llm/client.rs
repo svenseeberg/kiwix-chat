@@ -5,6 +5,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::toolcall::{hold_back, ToolCallGate};
 use super::types::{ChatMessage, Role, Tool, ToolCall};
 
 /// Client for an OpenAI-compatible chat-completions backend (llama.cpp, Ollama, …).
@@ -69,6 +70,10 @@ impl LlmClient {
     /// delivered via `on_reasoning`. Reasoning is display-only and is not included
     /// in the assembled message returned to the caller.
     ///
+    /// Tool calls the backend fails to parse out of the model's output (llama.cpp
+    /// without `--jinja`, or an unrecognized template format) are recovered from
+    /// the answer text instead; see [`ToolCallGate`].
+    ///
     /// Returns the fully assembled assistant message (answer text and/or tool calls).
     pub async fn stream_chat(
         &self,
@@ -102,17 +107,17 @@ impl LlmClient {
 
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
-        let mut content = String::new();
         let mut acc = ToolCallAccumulator::default();
         let mut think = ThinkSplitter::default();
+        let mut gate = ToolCallGate::new(tools);
+        let mut raw = RawOutput::default();
 
         loop {
             // Interruptible receive: either the next chunk arrives, or the caller
             // signals cancellation (which resolves even if the stream is stalled).
             let chunk = tokio::select! {
                 _ = cancel.changed() => {
-                    think.flush(&mut on_token, &mut on_reasoning, &mut content);
-                    return Ok(assemble(content, acc.finish()));
+                    return Ok(finalize(think, gate, acc.finish(), &raw, &mut on_token, &mut on_reasoning));
                 }
                 maybe = stream.next() => match maybe {
                     Some(c) => c,
@@ -131,8 +136,14 @@ impl LlmClient {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
-                    think.flush(&mut on_token, &mut on_reasoning, &mut content);
-                    return Ok(assemble(content, acc.finish()));
+                    return Ok(finalize(
+                        think,
+                        gate,
+                        acc.finish(),
+                        &raw,
+                        &mut on_token,
+                        &mut on_reasoning,
+                    ));
                 }
                 let delta: StreamChunk = match serde_json::from_str(data) {
                     Ok(d) => d,
@@ -154,12 +165,18 @@ impl LlmClient {
                     .flatten()
                     {
                         if !field.is_empty() {
+                            raw.reasoning.push_str(&field);
                             on_reasoning(&field);
                         }
                     }
                     // Answer text may embed inline <think>…</think> reasoning.
                     if let Some(text) = choice.delta.content {
-                        think.feed(&text, &mut on_token, &mut on_reasoning, &mut content);
+                        raw.content.push_str(&text);
+                        think.feed(
+                            &text,
+                            &mut |t: &str| gate.feed(t, &mut on_token),
+                            &mut on_reasoning,
+                        );
                     }
                     for tc in choice.delta.tool_calls {
                         acc.push(tc);
@@ -167,9 +184,48 @@ impl LlmClient {
                 }
             }
         }
-        think.flush(&mut on_token, &mut on_reasoning, &mut content);
-        Ok(assemble(content, acc.finish()))
+        Ok(finalize(
+            think,
+            gate,
+            acc.finish(),
+            &raw,
+            &mut on_token,
+            &mut on_reasoning,
+        ))
     }
+}
+
+/// Verbatim model output for one request, kept so a `--verbose` run shows exactly
+/// what the backend streamed when a tool call had to be recovered from the text
+/// (or was missed). `content` includes any inline `<think>` tags.
+#[derive(Default)]
+struct RawOutput {
+    content: String,
+    reasoning: String,
+}
+
+/// End of stream: release anything the splitter or the gate is still holding and
+/// assemble the assistant message. `calls` are the tool calls the backend itself
+/// reported; if it reported none, the gate may recover one from the answer text.
+fn finalize(
+    mut think: ThinkSplitter,
+    mut gate: ToolCallGate,
+    calls: Vec<ToolCall>,
+    raw: &RawOutput,
+    on_token: &mut impl FnMut(&str),
+    on_reasoning: &mut impl FnMut(&str),
+) -> ChatMessage {
+    think.flush(&mut |t: &str| gate.feed(t, &mut *on_token), on_reasoning);
+    let reported = calls.clone();
+    let (content, calls) = gate.finish(calls, on_token);
+    tracing::debug!(
+        raw_content = %raw.content,
+        raw_reasoning = %raw.reasoning,
+        reported_by_backend = ?reported,
+        executed = ?calls,
+        "assembled assistant message"
+    );
+    assemble(content, calls)
 }
 
 /// Splits streamed `content` into answer text and inline `<think>…</think>`
@@ -187,7 +243,6 @@ impl ThinkSplitter {
         text: &str,
         on_token: &mut impl FnMut(&str),
         on_reasoning: &mut impl FnMut(&str),
-        content: &mut String,
     ) {
         const OPEN: &str = "<think>";
         const CLOSE: &str = "</think>";
@@ -197,7 +252,6 @@ impl ThinkSplitter {
                 if let Some(pos) = self.buf.find(OPEN) {
                     if pos > 0 {
                         let before = self.buf[..pos].to_string();
-                        content.push_str(&before);
                         on_token(&before);
                     }
                     self.buf.drain(..pos + OPEN.len());
@@ -208,7 +262,6 @@ impl ThinkSplitter {
                 let safe = self.buf.len() - hold_back(&self.buf, OPEN);
                 if safe > 0 {
                     let emit = self.buf[..safe].to_string();
-                    content.push_str(&emit);
                     on_token(&emit);
                     self.buf.drain(..safe);
                 }
@@ -232,12 +285,7 @@ impl ThinkSplitter {
     }
 
     /// Emit any buffered remainder at end of stream (nothing more can arrive).
-    fn flush(
-        &mut self,
-        on_token: &mut impl FnMut(&str),
-        on_reasoning: &mut impl FnMut(&str),
-        content: &mut String,
-    ) {
+    fn flush(&mut self, on_token: &mut impl FnMut(&str), on_reasoning: &mut impl FnMut(&str)) {
         if self.buf.is_empty() {
             return;
         }
@@ -245,24 +293,9 @@ impl ThinkSplitter {
         if self.in_think {
             on_reasoning(&rest);
         } else {
-            content.push_str(&rest);
             on_token(&rest);
         }
     }
-}
-
-/// Length of the longest suffix of `buf` that is a (proper) prefix of `tag`,
-/// i.e. how many trailing bytes must be held back in case a tag is still forming.
-fn hold_back(buf: &str, tag: &str) -> usize {
-    let b = buf.as_bytes();
-    let t = tag.as_bytes();
-    let max = (t.len() - 1).min(b.len());
-    for k in (1..=max).rev() {
-        if b[b.len() - k..] == t[..k] {
-            return k;
-        }
-    }
-    0
 }
 
 /// Ensure the base URL ends with `/v1` and has no trailing slash.
@@ -386,4 +419,120 @@ struct FunctionDelta {
     name: Option<String>,
     #[serde(default)]
     arguments: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// Serve `body` once as an SSE response and return the backend base URL.
+    fn serve_once(body: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // Consume the whole request, so the client is not reset before it reads.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if sock.read(&mut byte).unwrap() == 0 {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_lowercase();
+            let len: usize = head
+                .split("content-length:")
+                .nth(1)
+                .and_then(|r| r.split("\r\n").next())
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut sink = vec![0u8; len];
+            sock.read_exact(&mut sink).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// Build an SSE stream whose deltas carry `chunks` as answer content.
+    fn sse(chunks: &[&str]) -> String {
+        let mut body = String::new();
+        for c in chunks {
+            let chunk = json!({ "choices": [{ "delta": { "content": c } }] });
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    /// Stream one completion from a stub backend advertising a `calculate` tool.
+    async fn stream(body: String) -> (ChatMessage, String) {
+        let base = serve_once(body);
+        let client = LlmClient::new(base, "stub").unwrap();
+        let tools = vec![Tool::function(
+            "calculate",
+            "",
+            json!({
+                "type": "object",
+                "properties": { "expression": { "type": "string" } },
+                "required": ["expression"]
+            }),
+        )];
+        // Keep the sender alive: a dropped one resolves `changed()` immediately.
+        let (_keep, mut cancel) = tokio::sync::watch::channel(false);
+        let mut shown = String::new();
+        let msg = client
+            .stream_chat(
+                &[ChatMessage::user("hi")],
+                &tools,
+                &mut cancel,
+                |t| shown.push_str(t),
+                |_| {},
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        (msg, shown)
+    }
+
+    #[tokio::test]
+    async fn recovers_a_tool_call_the_backend_left_in_the_text() {
+        let (msg, shown) = stream(sse(&[
+            "{\"name\": \"calcul",
+            "ate\", \"arguments\": {\"expression\": \"1 + 3\"}}",
+        ]))
+        .await;
+        let calls = msg.tool_calls.expect("tool call recovered from text");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "calculate");
+        assert_eq!(calls[0].function.arguments, r#"{"expression":"1 + 3"}"#);
+        assert_eq!(msg.content, None);
+        assert_eq!(shown, "", "the call must not be displayed as an answer");
+    }
+
+    #[tokio::test]
+    async fn recovers_a_tool_call_the_backend_reduced_to_its_arguments() {
+        // llama.cpp --jinja with a tool format it does not recognise streams only
+        // the arguments; the schema identifies the tool they belong to.
+        let (msg, shown) = stream(sse(&["{\"expression\":", " \"1 + 3\"}"])).await;
+        let calls = msg.tool_calls.expect("tool call recovered from arguments");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "calculate");
+        assert_eq!(calls[0].function.arguments, r#"{"expression":"1 + 3"}"#);
+        assert_eq!(msg.content, None);
+        assert_eq!(shown, "");
+    }
+
+    #[tokio::test]
+    async fn streams_a_plain_answer_with_reasoning_stripped() {
+        let (msg, shown) = stream(sse(&["<think>hmm</think>", "1 + 3 ", "is 4."])).await;
+        assert!(msg.tool_calls.is_none());
+        assert_eq!(msg.content.as_deref(), Some("1 + 3 is 4."));
+        assert_eq!(shown, "1 + 3 is 4.");
+    }
 }
