@@ -83,10 +83,11 @@ host, a non-default port, or a `--urlRootLocation` prefix all fit in one value
 
 ## Agent tools
 
-The model is given five tools. The first three are backed by the public Kiwix HTTP API:
+The model is given six tools. The first four are backed by the public Kiwix HTTP API:
 
 - **`search_wikipedia(query, lang?, limit?)`** → `/search?…&format=xml`
 - **`read_article(zim_name, path)`** → `/raw/<zim>/content/<path>` (converted to text)
+- **`grep_article(zim_name, path, query, context?)`** → fetches the article and returns only the lines matching `query`, with `context` lines around each match (default 3) — cheaper than `read_article` for finding a specific fact in a long article
 - **`list_books()`** → `/catalog/v2/entries` (discover available ZIMs & languages)
 - **`calculate(expression)`** → offline arithmetic via [`evalexpr`](https://crates.io/crates/evalexpr) (math functions need a `math::` prefix, e.g. `math::sqrt(2)`; `^`/`**` for power; `pi` and `e` constants available)
 - **`research(question, lang?)`** → delegates a focused question to an isolated sub-agent
@@ -120,6 +121,27 @@ src/
 - Only offline, local endpoints are used; no external network calls are made.
 - Answer quality depends on the local model's tool-calling ability and the ZIM
   content available to Kiwix.
+- Tool calls are read from the `tool_calls` field of the response. When a backend
+  does not parse them out of the model's output — llama.cpp started without
+  `--jinja`, or with a chat template whose tool syntax it does not recognize — the
+  call arrives as plain text instead. Such text is detected and executed as a real
+  tool call rather than shown as an answer (`src/llm/toolcall.rs`). Recognized
+  forms, in decreasing order of evidence:
+
+  | Output | Recovered because |
+  | ------ | ----------------- |
+  | `{"name": "calculate", "arguments": {…}}` | names an advertised tool (also inside `<tool_call>…</tool_call>`, `[TOOL_CALLS]`, or a ```` ```json ```` fence) |
+  | `calculate(expression="1 + 3")`, `!calculate{expr: "1 + 3"}`, `<function=calculate>{…}` | names an advertised tool in a non-JSON syntax; bare keys, single quotes, `key=value` and positional arguments are parsed, and for a single-parameter tool a misnamed argument (`expr` → `expression`) is corrected |
+  | `{"expression": "1 + 3"}` | no name at all, but the keys fit exactly one advertised tool's schema |
+
+  Nothing is guessed: a call is only produced when it resolves to an advertised
+  tool, so JSON that merely has a `name` field, or arguments that fit several
+  tools, stay answer text. Running `llama-server --jinja` is still preferable,
+  since the model then sees its native tool-call format and the server reports the
+  call itself.
+- If a tool call is still missed, run with `--verbose` and look at `kiwix-chat.log`:
+  every completion logs the verbatim `raw_content` / `raw_reasoning` the backend
+  streamed, the calls it reported, and the calls that were executed.
 
 ## License
 
