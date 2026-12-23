@@ -2,4 +2,4 @@ pub mod client;
 pub mod types;
 
 pub use client::LlmClient;
-pub use types::{ChatMessage, Tool};
+pub use types::{ChatMessage, Role, Tool};

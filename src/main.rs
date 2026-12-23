@@ -10,7 +10,7 @@ use clap::Parser;
 use config::{Cli, LLM_AUTODETECT_URLS, LLM_PROBE_TIMEOUT_SECS};
 use kiwix::KiwixClient;
 use llm::LlmClient;
-use tui::App;
+use tui::{App, Store};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -27,12 +27,20 @@ async fn main() -> Result<()> {
     let kiwix = KiwixClient::new(cli.kiwix_base())?;
     let kiwix_reachable = kiwix.is_reachable().await;
 
+    let store = cli
+        .data_dir
+        .clone()
+        .or_else(Store::default_dir)
+        .map(Store::new);
+
     let app = App::new(
         llm,
         kiwix,
         kiwix_reachable,
         cli.lang.clone(),
         cli.max_rounds,
+        store,
+        cli.resume,
     );
     tui::run(app).await
 }

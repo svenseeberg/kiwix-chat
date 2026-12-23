@@ -1,10 +1,12 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
 use super::app::{App, DisplayKind, DisplayMessage};
+use super::input::Editor;
+use super::store::{self, relative_time};
 
 /// Muted palette — soft, low-saturation tones so no single color reads as loud.
 const FG_TEXT: Color = Color::Rgb(0xCC, 0xCC, 0xCC); // soft white body text
@@ -20,11 +22,14 @@ const FG_DIM: Color = Color::Rgb(0x80, 0x80, 0x80); // grey for subdued text
 /// Render the whole UI: chat pane, input box, and status bar.
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    // The input box grows with its wrapped content, but never so tall that the
-    // chat pane drops below its 3-line minimum.
-    let rows = input_rows(&app.input, input_inner_width(area.width));
-    let max_content = (area.height as usize).saturating_sub(1 + 3 + 2).max(1);
-    let input_height = (rows.min(max_content) + 2) as u16;
+    // The input box grows with its wrapped content up to a third of the screen,
+    // and never so tall that the chat pane drops below its 3-line minimum.
+    let (rows, _) = app.editor.layout(input_inner_width(area.width));
+    let max_content = (area.height as usize)
+        .saturating_sub(1 + 3 + 2)
+        .min((area.height as usize / 3).max(3))
+        .max(1);
+    let input_height = (rows.len().min(max_content) + 2) as u16;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -38,6 +43,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_chat(f, app, chunks[0]);
     draw_input(f, app, chunks[1]);
     draw_status(f, app, chunks[2]);
+    if app.picker.is_some() {
+        draw_picker(f, app, area);
+    }
 }
 
 /// Usable text width inside the input box (total width minus the two borders).
@@ -45,16 +53,9 @@ fn input_inner_width(total_width: u16) -> usize {
     (total_width.saturating_sub(2)).max(1) as usize
 }
 
-/// Number of rows the prompt line `"> {input}"` occupies once hard-wrapped to
-/// `width` columns. The trailing cursor position counts, so a line filled exactly
-/// to `width` reports one extra row (the cursor sits on a fresh line).
-fn input_rows(input: &str, width: usize) -> usize {
-    let cols = 2 + input.chars().count(); // "> " prefix + text
-    cols / width + 1
-}
-
 fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" kiwix-chat ");
+    let title = format!(" kiwix-chat — {} ", app.display_title());
+    let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
     let width = inner.width.max(1) as usize;
     let height = inner.height as usize;
@@ -1059,7 +1060,7 @@ fn append_char(dst: &mut Vec<Seg>, c: char, style: Style) {
     dst.push((c.to_string(), style));
 }
 
-fn draw_input(f: &mut Frame, app: &App, area: Rect) {
+fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     let title = if app.busy {
         " thinking… (Esc to interrupt) "
     } else {
@@ -1076,38 +1077,139 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
         .border_style(style);
 
     let width = input_inner_width(area.width);
-    let rows = wrap_input(&app.input, width);
+    app.input_cols = Editor::content_width(width);
+    let (rows, (cursor_row, cursor_col)) = app.editor.layout(width);
     // Visible text rows (box height minus the two borders).
-    let visible = area.height.saturating_sub(2) as usize;
-    // Keep the last (cursor) row in view when the content is taller than the box.
-    let scroll = rows.len().saturating_sub(visible);
+    let visible = (area.height.saturating_sub(2) as usize).max(1);
+    // Keep the cursor row in view when the content is taller than the box.
+    let scroll = (cursor_row + 1).saturating_sub(visible);
 
-    let lines: Vec<Line> = rows.iter().map(|r| Line::from(r.clone())).collect();
+    let mut lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+    if app.editor.is_empty() {
+        let hint = if app.busy {
+            "keep typing; Enter sends once the answer is done"
+        } else {
+            "Ask a question · Shift+Enter or Alt+Enter for a new line · /help"
+        };
+        lines[0]
+            .spans
+            .push(Span::styled(hint, Style::default().fg(FG_DIM)));
+    }
     let paragraph = Paragraph::new(lines)
         .block(block)
         .scroll((scroll as u16, 0));
     f.render_widget(paragraph, area);
 
-    if !app.busy {
-        // Cursor sits just past the last character; project that column/row onto
-        // the wrapped layout, accounting for any vertical scroll.
-        let cols = 2 + app.input.chars().count();
-        let cursor_row = cols / width;
-        let cursor_col = cols % width;
+    if app.picker.is_none() {
         let x = area.x + 1 + cursor_col as u16;
-        let y = area.y + 1 + (cursor_row.saturating_sub(scroll)) as u16;
+        let y = area.y + 1 + (cursor_row - scroll) as u16;
         f.set_cursor_position((x, y));
     }
 }
 
-/// Hard-wrap `"> {input}"` into rows of at most `width` columns (character-based,
-/// matching the single-column-per-char cursor model used elsewhere).
-fn wrap_input(input: &str, width: usize) -> Vec<String> {
-    let text: Vec<char> = format!("> {input}").chars().collect();
-    if text.is_empty() {
-        return vec![String::new()];
+/// Shorten `s` to at most `max` chars, ending with `…` when cut.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
     }
-    text.chunks(width).map(|c| c.iter().collect()).collect()
+    let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+/// The saved-chats popup, centered over the whole screen.
+fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.picker else { return };
+    let visible = p.visible();
+
+    let width = (area.width * 4 / 5).clamp(area.width.min(40), area.width.min(100));
+    let max_h = (area.height * 4 / 5).max(6).min(area.height);
+    let height = (visible.len() as u16 + 3).clamp(6.min(max_h), max_h);
+    let rect = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT_USER))
+        .title(format!(" Saved chats ({}) ", p.items.len()))
+        .title_bottom(
+            Line::from(" Enter open · / filter · d delete · n new · Esc close ").centered(),
+        );
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+
+    let head_line = if p.confirm_delete {
+        let title = p.selected_item().map(|c| c.title.as_str()).unwrap_or("");
+        Line::from(Span::styled(
+            format!(
+                "Delete '{}'? y to confirm, any other key cancels",
+                truncate(title, 40)
+            ),
+            Style::default().fg(ACCENT_ERR).add_modifier(Modifier::BOLD),
+        ))
+    } else if p.filtering || !p.filter.is_empty() {
+        let cursor = if p.filtering { "▏" } else { "" };
+        Line::from(vec![
+            Span::styled("/ ", Style::default().fg(ACCENT_USER)),
+            Span::raw(format!("{}{cursor}", p.filter)),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "Most recent first. Type / to filter by title.",
+            Style::default().fg(FG_DIM),
+        ))
+    };
+    f.render_widget(Paragraph::new(head_line), head);
+
+    if visible.is_empty() {
+        let msg = if p.items.is_empty() {
+            "No saved chats yet."
+        } else {
+            "No chats match the filter."
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(msg, Style::default().fg(FG_DIM))),
+            body,
+        );
+        return;
+    }
+
+    let now = store::now();
+    let cols = body.width as usize;
+    let items: Vec<ListItem> = visible
+        .iter()
+        .map(|c| {
+            let marker = if c.id == app.chat.id { "● " } else { "  " };
+            let plural = if c.turns == 1 { "" } else { "s" };
+            let meta = format!(
+                "{} message{plural} · {}",
+                c.turns,
+                relative_time(c.updated, now)
+            );
+            let title_w = cols.saturating_sub(marker.chars().count() + meta.chars().count() + 2);
+            let title = truncate(&c.title, title_w);
+            let pad = title_w.saturating_sub(title.chars().count()) + 2;
+            ListItem::new(Line::from(vec![
+                Span::styled(marker, Style::default().fg(ACCENT_AI)),
+                Span::styled(title, Style::default().fg(FG_TEXT)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(meta, Style::default().fg(FG_DIM)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items).highlight_style(
+        Style::default()
+            .bg(Color::Rgb(0x3A, 0x40, 0x4A))
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default().with_selected(Some(p.selected));
+    f.render_stateful_widget(list, body, &mut state);
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
@@ -1131,7 +1233,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(format!("  lang:{}  ", app.lang)),
         Span::styled(status, Style::default().add_modifier(Modifier::DIM)),
         Span::raw(format!("  {ctx}")),
-        Span::raw("  PgUp/PgDn scroll · Tab thinking · /quit"),
+        Span::raw("  Ctrl+O chats · Ctrl+N new · Tab thinking · /help"),
     ]);
     f.render_widget(Paragraph::new(line), area);
 }

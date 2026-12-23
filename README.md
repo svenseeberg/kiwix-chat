@@ -54,15 +54,37 @@ On startup the app auto-detects the LLM backend (probing `:8080` then `:11434`,
 Type a question and press **Enter**. The agent will search Wikipedia, read
 articles (shown as dim activity lines), and stream back a cited answer.
 
-| Key / command      | Action                                  |
-| ------------------ | --------------------------------------- |
-| `Enter`            | Send the message                        |
-| `PgUp` / `PgDn`    | Scroll the transcript                   |
-| `/lang <code>`     | Set the search language (e.g. `/lang fra`) |
-| `/clear`           | Clear the conversation                  |
-| `/quit`            | Exit (also `Ctrl+C`)                    |
+| Key / command                         | Action                                              |
+| ------------------------------------- | --------------------------------------------------- |
+| `Enter`                               | Send the message                                    |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+J`| Insert a line break (`Shift+Enter` needs a terminal with the kitty keyboard protocol, e.g. kitty, WezTerm, foot, Ghostty) |
+| `Up` / `Down`                         | Move between input lines; on the first/last line, recall earlier prompts |
+| `Ctrl+←/→`, `Home` / `End`            | Move by word / to line start or end                 |
+| `Ctrl+W`, `Ctrl+U`, `Ctrl+K`          | Delete word / to line start / to line end           |
+| `Ctrl+Z` / `Ctrl+Y`                   | Undo / redo in the input                            |
+| `Ctrl+O` or `/chats`                  | Open the saved chats list                           |
+| `Ctrl+N` or `/new` (`/clear`)         | Start a new chat                                    |
+| `/rename <title>`                     | Rename the current chat                             |
+| `PgUp` / `PgDn`                       | Scroll the transcript (`Home`/`End` too when the input is empty) |
+| `Tab`                                 | Expand/collapse thinking and research blocks        |
+| `Esc`                                 | Interrupt a running answer                          |
+| `/lang <code>`                        | Set the search language (e.g. `/lang fra`)          |
+| `/help`                               | Show all keys and commands                          |
+| `/quit`                               | Exit (also `Ctrl+C` on an empty input, or `Ctrl+D`) |
 
-The status bar shows the active model, Kiwix reachability, and search language.
+Pasted text is inserted as-is, including line breaks. The status bar shows the
+active model, Kiwix reachability, search language, and context size.
+
+### Saved chats
+
+Every chat is saved automatically after each answer, as one JSON file per chat
+in `$XDG_DATA_HOME/kiwix-chat/chats` (usually `~/.local/share/kiwix-chat/chats`;
+override with `--data-dir`). A chat is titled after its first message.
+
+`Ctrl+O` opens the list of saved chats, newest first: `Enter` opens one, `/`
+filters by title, `d` deletes (after confirmation), `n` starts a new chat, and
+`Esc` closes the list. Each start opens a new chat; pass `--resume` to reopen
+the most recent one instead.
 
 ## Configuration
 
@@ -75,6 +97,8 @@ Every flag also reads an environment variable (flag > env > default/autodetect):
 | `--model`      | `KIWIX_CHAT_MODEL`    | first `/v1/models` entry         | Model id                                 |
 | `--lang`       | `KIWIX_CHAT_LANG`     | `eng`                            | 3-letter search language code            |
 | `--max-rounds` | `KIWIX_CHAT_MAX_ROUNDS` | `6`                            | Max agent tool-call rounds per turn      |
+| `--resume`     |                       | off                              | Reopen the most recent saved chat        |
+| `--data-dir`   | `KIWIX_CHAT_DATA_DIR` | `$XDG_DATA_HOME/kiwix-chat/chats`| Where chats are saved                    |
 | `--verbose`    |                       | off                              | Write `kiwix-chat.log` (TUI owns stdout) |
 
 The `--kiwix-url` / `--llm-url` arguments accept a full base URL, so a remote
@@ -112,7 +136,7 @@ src/
   kiwix/         # kiwix-serve client + XML/OPDS parsing (client.rs, parse.rs)
   llm/           # OpenAI-compatible streaming client + types
   agent/         # tool schemas, dispatch, multi-round loop, system prompt
-  tui/           # ratatui app state, event loop, rendering
+  tui/           # ratatui app state, event loop, rendering, input editor, chat storage
 ```
 
 ## Notes

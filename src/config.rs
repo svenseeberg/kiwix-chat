@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::Parser;
 
 /// Terminal chat UI backed by a local LLM agent and a local Kiwix (Wikipedia) server.
@@ -23,6 +25,14 @@ pub struct Cli {
     /// Maximum number of agent tool-call rounds per user turn.
     #[arg(long, env = "KIWIX_CHAT_MAX_ROUNDS", default_value_t = 6)]
     pub max_rounds: usize,
+
+    /// Reopen the most recently updated saved chat instead of starting a new one.
+    #[arg(short, long)]
+    pub resume: bool,
+
+    /// Directory where chats are saved. Defaults to $XDG_DATA_HOME/kiwix-chat/chats.
+    #[arg(long, env = "KIWIX_CHAT_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
 
     /// Write a debug log to kiwix-chat.log instead of stdout (which the TUI owns).
     #[arg(short, long)]
